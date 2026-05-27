@@ -1349,15 +1349,21 @@ function URI_TAG(cnt0,tag0) {
 
 // 方便代理链的实现
 function ServerRelay(src,dst) {
-  var rsts=[]
+  var seen = {}
   for (var i=0; i<src.length; i++) {
-    serverA = src[i].indexOf("-host")==-1? src[i].split("=")[1].split(":")[0].trim() : src[i].split("-host")[1].split("=")[1].split(",")[0].trim()
-    type = /^[a-z]/.test(serverA) || /[a-z]$/.test(serverA)? "host":"ip"
-    rst = type == "ip"? "ip-cidr,"+serverA+"/32,"+dst : "host-suffix,"+serverA+","+dst 
-    rsts.push(rst)
+    if (!src[i].trim()) continue
+    var serverA = src[i].split("=")[1].split(":")[0].trim()
+    var isHost = /^[a-z]/i.test(serverA) || /[a-z]$/i.test(serverA)
+    if (isHost) {
+      // 取二级域名（最后两段）作为去重 key，生成 host-suffix 规则
+      var parts = serverA.split(".")
+      var apex = parts.length >= 2 ? parts.slice(-2).join(".") : serverA
+      seen[apex] = "host-suffix," + apex + "," + dst
+    } else {
+      seen[serverA] = "ip-cidr," + serverA + "/32," + dst
+    }
   }
-  return rsts.join("\n")
-  
+  return Object.keys(seen).map(function(k){ return seen[k] }).join("\n")
 }
 
 // 用于某些奇葩用户不使用 raw 链接的问题
