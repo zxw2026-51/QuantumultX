@@ -603,6 +603,7 @@ var Pcsha256 = mark0 && para1.indexOf("csha=") != -1 && version >= 646? para1.sp
 var Ppsha256 = mark0 && para1.indexOf("psha=") != -1 && version >= 646? para1.split("psha=")[1].split("&")[0] : ""; // pubkey-sha256 混淆参数
 var typeQ = $resource.type? $resource.type:"unsupported"   //返回 field 类型参数
 var PRelay =mark0 && para1.indexOf("relay=") != -1 ? decodeURIComponent(para1.split("relay=")[1].split("&")[0]) : ""; // 节点 relay 参数, 用于实现代理链功能
+var RelayAsyncStarted = false; // 是否已真正发起 relay 的异步 DNS 解析（$done 会在其回调里调用）；只有走到这条路径才应跳过其它同步 $done，避免 PRelay!="" 但异步流程未启动(如类型识别错误/内容为空)时脚本挂起
 var PUOT = mark0 && para1.indexOf("uot=") != -1 && version >= 665? para1.split("uot=")[1].split("&")[0] : ""; // 节点 udp-over-tcp 开启
 var PcheckU = mark0 && para1.indexOf("checkurl=") != -1 ? decodeURIComponent(para1.split("checkurl=")[1].split("&")[0]) : ""; // 节点 server_check_url 参数
 typeQ = PRelay!=""? "server":typeQ
@@ -750,12 +751,12 @@ function Parser() {
   } else {
     total=""
   }
-    $done({ content: total });
+    if (!RelayAsyncStarted) { $done({ content: total }); } // relay 异步路径的 $done 已在 FinishServerOutput 中调用，此处需跳过避免抢先结束脚本
 }
 
 if (typeof($resource)!=="undefined" && PProfile == 0) {
   Parser()
-  $done({ content: total, info: Finfo })
+  if (!RelayAsyncStarted) { $done({ content: total, info: Finfo }) } // 同上，relay 异步路径跳过，避免抢先结束脚本
 } else if (PProfile != 0) {
   try {
     Profile_Handle()
@@ -792,6 +793,24 @@ function ParseUnknown(cnt){
 }
 }
 
+
+// server 类型最终输出的公共收尾逻辑（PNS 提示 + $done），
+// 供同步(非relay)与异步(relay，需等待 DoH 解析完成)两条路径共用
+function FinishServerOutput(finalTotal) {
+  total = finalTotal
+  if (PNS !=0) {
+    if (version >913) {
+      $notify("⚠️ 存在 Quantumult X 不支持的节点", "⚠️ 已忽略相关节点，共计 ➟ "+PNS+" 条", "⚠️ 此版本暂不支持 Hysteria2/Tuic 等类型, 以及 http-upgrade/xhttp/grpc/mkcp/h2” 等类型 vless\n\n"+NSList.join("\n"))
+    } else {
+      $notify("⚠️ 存在 Quantumult X 不支持的节点", "⚠️ 已忽略相关节点，共计 ➟ "+PNS+" 条", "⚠️ 此版本暂不支持 Hysteria2/Anytls 等类型, 以及 http-upgrade/xhttp/grpc/mkcp/h2” 等类型 vless\n\n"+NSList.join("\n"))
+    }
+  }
+  if(Pflow==1) {
+    //$notify("添加流量信息","xxx","xxxx")
+    $done({ content: total, info: {bytes_used: 3073741824, bytes_remaining: 2147483648, expire_date: 1854193966}});
+  //$notify("done?","strange")
+  } else { $done({ content: total });}
+}
 
 function ResourceParse() {
   //预处理，分流/重写等处理完成
@@ -906,19 +925,17 @@ function ResourceParse() {
       total = TagCheck_QX(total).join("\n") //节点名检查
       if (PUOT==1) { total = total.split("\n").map(UOT).join("\n")}
       if (Pcnt == 1 && total!=undefined) {$notify("⟦" + subtag + "⟧"+"解析后最终返回内容" , "节点数量: " +total.split("\n").length, total)}
-      total = PRelay==""? Base64.encode(total) : ServerRelay(total.split("\n"),PRelay) //强制节点类型 base64 加密后再导入 Quantumult X, 如果是relay，则转换成分流类型
-      if (PNS !=0) {
-        if (version >913) {
-          $notify("⚠️ 存在 Quantumult X 不支持的节点", "⚠️ 已忽略相关节点，共计 ➟ "+PNS+" 条", "⚠️ 此版本暂不支持 Hysteria2/Tuic 等类型, 以及 http-upgrade/xhttp/grpc/mkcp/h2” 等类型 vless\n\n"+NSList.join("\n"))
-        } else {
-          $notify("⚠️ 存在 Quantumult X 不支持的节点", "⚠️ 已忽略相关节点，共计 ➟ "+PNS+" 条", "⚠️ 此版本暂不支持 Hysteria2/Anytls 等类型, 以及 http-upgrade/xhttp/grpc/mkcp/h2” 等类型 vless\n\n"+NSList.join("\n"))
-        }
+      if (PRelay=="") { //强制节点类型 base64 加密后再导入 Quantumult X
+        FinishServerOutput(Base64.encode(total))
+      } else { // relay，转换成分流类型；ServerRelay 内含 DoH 解析，异步返回，$done 在其回调内调用
+        RelayAsyncStarted = true
+        ServerRelay(total.split("\n"),PRelay).then(FinishServerOutput, function(err) {
+          if (Perror == 0) {
+            $notify("❌ 解析出现错误", "⚠️ 请点击通知，发送订阅链接进行反馈", String(err), bug_link);
+          }
+          $done({ content: "" })
+        })
       }
-      if(Pflow==1) {
-        //$notify("添加流量信息","xxx","xxxx")
-        $done({ content: total, info: {bytes_used: 3073741824, bytes_remaining: 2147483648, expire_date: 1854193966}});
-      //$notify("done?","strange")
-      } else { $done({ content: total });}
     } else { // total length = 0
       if(Perror == 0) {
       if (PNS !=0) { // 全部为不支持类型节点
@@ -1347,9 +1364,26 @@ function URI_TAG(cnt0,tag0) {
   return cnt0
 }
 
-// 方便代理链的实现
+// relay 配合 via-interface 使用时，流量二次进入分流引擎（TUN 回环）只携带目的 IP，
+// 没有 host/SNI 信息，host-suffix 规则匹配不到，必须依赖 ip-cidr。这里用 DoH 解析
+// 真实域名对应 IP，一并生成 ip-cidr 规则兜底。
+function DoHResolve(domain) {
+  return $task.fetch({
+    url: "https://cloudflare-dns.com/dns-query?name=" + encodeURIComponent(domain) + "&type=A",
+    headers: { "accept": "application/dns-json" }
+  }).then(function(resp) {
+    try {
+      var json = JSON.parse(resp.body)
+      return (json.Answer || []).filter(function(a){ return a.type == 1 }).map(function(a){ return a.data })
+    } catch (e) { return [] }
+  }, function() { return [] }) // 解析失败时忽略，不影响其它节点
+}
+
+// 方便代理链的实现，返回 Promise<string>（需要额外做 DNS 解析以生成 ip-cidr 兜底规则）
 function ServerRelay(src,dst) {
-  var seen = {}
+  var seen = {}   // host-suffix 规则，按二级域名去重
+  var ipSeen = {} // ip-cidr 规则，按 IP 去重
+  var hosts = []  // 待 DoH 解析的真实域名(节点级,而非二级域名,不同子域名 IP 可能不同)
   for (var i=0; i<src.length; i++) {
     if (!src[i].trim()) continue
     var serverA = src[i].split("=")[1].split(":")[0].trim()
@@ -1359,11 +1393,25 @@ function ServerRelay(src,dst) {
       var parts = serverA.split(".")
       var apex = parts.length >= 2 ? parts.slice(-2).join(".") : serverA
       seen[apex] = "host-suffix," + apex + "," + dst
+      if (hosts.indexOf(serverA) == -1) { hosts.push(serverA) }
     } else {
-      seen[serverA] = "ip-cidr," + serverA + "/32," + dst
+      ipSeen[serverA] = "ip-cidr," + serverA + "/32," + dst
     }
   }
-  return Object.keys(seen).map(function(k){ return seen[k] }).join("\n")
+  function buildResult() {
+    return Object.keys(seen).map(function(k){ return seen[k] })
+      .concat(Object.keys(ipSeen).map(function(k){ return ipSeen[k] }))
+      .join("\n")
+  }
+  if (hosts.length == 0 || typeof $task == "undefined") { // 无域名需解析 / 当前环境不支持 $task.fetch
+    return Promise.resolve(buildResult())
+  }
+  var tasks = hosts.map(function(h) {
+    return DoHResolve(h).then(function(ips) {
+      ips.forEach(function(ip) { ipSeen[ip] = "ip-cidr," + ip + "/32," + dst })
+    })
+  })
+  return Promise.all(tasks).then(buildResult)
 }
 
 // 用于某些奇葩用户不使用 raw 链接的问题
